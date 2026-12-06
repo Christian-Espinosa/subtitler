@@ -41,6 +41,11 @@ BUDGET_FACTOR = 0.9
 REWRITE_OVER = 1.15
 CHUNK = 40                 # cues per request
 CONTEXT_CHARS = 12000      # how much of the whole transcript goes as context
+# Option `context="window"` (6/12, cost): the whole-transcript context is sent with EVERY batch (~3,000 tokens x each batch of
+# CHUNK cues: about three quarters of all the input tokens of a video). In "window" mode each batch gets only the opening of the
+# video (what it is about, the names) plus the cues just before and just after the batch. Default stays "all" (as before).
+CONTEXT_HEAD_CHARS = 600
+CONTEXT_NEIGHBOURS = 12    # cues before and after the batch
 TIMEOUT = 120
 RETRIES = 2
 
@@ -195,22 +200,22 @@ SYSTEM = (
 )
 
 
-def _user(cues: list[dict], src: str, tgt: str, context: str, shorter: bool) -> str:
+def _user(cues: list[dict], src: str, tgt: str, context: str, shorter: bool, label: str = "WHOLE VIDEO TRANSCRIPT") -> str:
     task = ("These translations are too long for their time. Rewrite each one SHORTER, within "
             "max_chars, keeping the meaning." if shorter else
             f"Translate each cue from {LANG_NAMES.get(src, src)} to {LANG_NAMES.get(tgt, tgt)}.")
-    return (f"WHOLE VIDEO TRANSCRIPT (context only, do not translate it all):\n{context}\n\n"
+    return (f"{label} (context only, do not translate it all):\n{context}\n\n"
             f"{task}\nCUES:\n{json.dumps({'cues': cues}, ensure_ascii=False)}")
 
 
 Chat = Callable[[Provider, list[dict]], str]
 
 
-def _ask(cues: list[dict], src: str, tgt: str, context: str, report: Report, *, shorter: bool = False,
+def _ask(cues: list[dict], src: str, tgt: str, context: str, report: Report, *, shorter: bool = False, label: str = "WHOLE VIDEO TRANSCRIPT",
          chat: Chat = _post, providers: Sequence[Provider] = PROVIDERS, sleep=time.sleep) -> dict[int, str]:
     ids = [c["i"] for c in cues]
     messages = [{"role": "system", "content": SYSTEM},
-                {"role": "user", "content": _user(cues, src, tgt, context, shorter)}]
+                {"role": "user", "content": _user(cues, src, tgt, context, shorter, label)}]
     usable = [p for p in providers if p.key()]
     if not usable:
         raise RuntimeError("no translation provider configured: set NVIDIA_API_KEY (free) or DEEPSEEK_API_KEY")
@@ -235,24 +240,43 @@ def _ask(cues: list[dict], src: str, tgt: str, context: str, report: Report, *, 
     raise RuntimeError("no provider returned a valid translation: " + "; ".join(report.failures[-4:]))
 
 
+def context_for(texts: Sequence[str], first: int, last: int, mode: str = "all") -> str:
+    """The context text for the batch of cues `first`..`last` (indexes, `last` excluded). "all": the whole transcript cut at
+    CONTEXT_CHARS (the same for every batch, as always). "window": the opening + the neighbouring cues. Pure."""
+    if mode != "window":
+        return " ".join(texts)[:CONTEXT_CHARS]
+    head = " ".join(texts)[:CONTEXT_HEAD_CHARS]
+    before = texts[max(0, first - CONTEXT_NEIGHBOURS):first]
+    after = texts[last:last + CONTEXT_NEIGHBOURS]
+    parts = [head] if first > CONTEXT_NEIGHBOURS else []        # a batch that starts at the top already has the opening in its cues
+    if before:
+        parts.append("... " + " ".join(before))
+    if after:
+        parts.append("(next) " + " ".join(after))
+    return " ".join(parts)[:CONTEXT_CHARS]
+
+
 def translate_cues(cues: Iterable[tuple[float, float, str]], src: str, tgt: str, *,
                    chat: Chat = _post, providers: Sequence[Provider] = PROVIDERS,
-                   report: Report | None = None, sleep=time.sleep) -> list[str]:
-    """One translation per cue, same order, timings untouched."""
+                   report: Report | None = None, sleep=time.sleep, context: str = "all") -> list[str]:
+    """One translation per cue, same order, timings untouched. `context`: "all" (default) or "window" (see CONTEXT_HEAD_CHARS)."""
     cues = list(cues)
     report = report if report is not None else Report()
-    context = " ".join(t for _, _, t in cues)[:CONTEXT_CHARS]
+    texts = [t for _, _, t in cues]
+    context_mode = context
+    label = "EXCERPTS OF THE VIDEO TRANSCRIPT (its opening and the cues around this batch)" if context == "window" else "WHOLE VIDEO TRANSCRIPT"
     items = [{"i": n + 1, "text": t, "max_chars": budget(a, b, tgt)} for n, (a, b, t) in enumerate(cues)]
     result: dict[int, str] = {}
     for k in range(0, len(items), CHUNK):
         part = items[k:k + CHUNK]
-        result.update(_ask(part, src, tgt, context, report, chat=chat, providers=providers, sleep=sleep))
+        context = context_for(texts, k, k + len(part), context_mode)
+        result.update(_ask(part, src, tgt, context, report, label=label, chat=chat, providers=providers, sleep=sleep))
         long = [{"i": c["i"], "text": result[c["i"]], "max_chars": c["max_chars"]}
                 for c in part if len(result[c["i"]]) > REWRITE_OVER * c["max_chars"]]
         if long:
             report.rewritten += len(long)
             try:
-                result.update(_ask(long, tgt, tgt, context, report, shorter=True,
+                result.update(_ask(long, tgt, tgt, context, report, shorter=True, label=label,
                                    chat=chat, providers=providers, sleep=sleep))
             except RuntimeError as exc:  # keep the longer version and say so, never drop text
                 report.failures.append(f"rewrite shorter failed, kept the long version: {exc}"[:200])
